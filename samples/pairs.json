@@ -1,0 +1,14 @@
+{
+  "key": "pairs",
+  "board": "四对",
+  "cells": [
+    {"name": "a0", "row": 0, "column": 0, "tile": "白"},
+    {"name": "a1", "row": 0, "column": 1, "tile": "青"},
+    {"name": "b0", "row": 0, "column": 3, "tile": "白"},
+    {"name": "b1", "row": 0, "column": 4, "tile": "青"},
+    {"name": "c0", "row": 0, "column": 6, "tile": "白"},
+    {"name": "c1", "row": 0, "column": 7, "tile": "青"},
+    {"name": "d0", "row": 0, "column": 9, "tile": "白"},
+    {"name": "d1", "row": 0, "column": 10, "tile": "青"}
+  ]
+}

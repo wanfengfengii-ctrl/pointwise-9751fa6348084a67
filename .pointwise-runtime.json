@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "kind": "web",
+  "setup": [["python3", "-B", "-m", "bench.http", "init", "workshop.sqlite3"]],
+  "start": ["sh", "-c", "case \"$1\" in 127.0.0.1|localhost) exec python3 -B -m bench.http serve workshop.sqlite3 --port \"$2\" ;; *) exit 2 ;; esac", "workshop", "${POINTWISE_HOST}", "${POINTWISE_PORT}"],
+  "readiness_path": "/",
+  "verify": ["python3", "-B", "check_project.py"],
+  "demo": ["python3", "-B", "-m", "bench.http", "demo"]
+}

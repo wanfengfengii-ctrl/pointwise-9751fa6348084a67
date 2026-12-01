@@ -1,0 +1,10 @@
+{
+  "key": "ribbon",
+  "board": "彩带",
+  "cells": [
+    {"name": "left", "row": 0, "column": 0, "tile": "红"},
+    {"name": "middle", "row": 0, "column": 1, "tile": "白"},
+    {"name": "right", "row": 0, "column": 2, "tile": "红"},
+    {"name": "space", "row": 0, "column": 3, "tile": null}
+  ]
+}
