@@ -90,6 +90,30 @@ CREATE TABLE IF NOT EXISTS report_members (
     PRIMARY KEY (report, position),
     UNIQUE (report, receipt)
 );
+CREATE TABLE IF NOT EXISTS rework_orders (
+    id INTEGER PRIMARY KEY,
+    fit INTEGER NOT NULL REFERENCES fits(id),
+    kind TEXT NOT NULL CHECK (kind IN ('clip', 'fixed')),
+    base_edition INTEGER NOT NULL REFERENCES editions(id),
+    seam TEXT NOT NULL,
+    clip TEXT,
+    policy TEXT NOT NULL DEFAULT 'clip' CHECK (policy IN ('clip', 'located')),
+    status TEXT NOT NULL DEFAULT 'reserved' CHECK (status IN ('reserved', 'started', 'finished')),
+    start_actual TEXT,
+    finish_actual TEXT,
+    basis TEXT NOT NULL DEFAULT '{}',
+    UNIQUE (fit, seam, clip)
+);
+CREATE INDEX IF NOT EXISTS rework_orders_fit ON rework_orders(fit, id);
+CREATE TABLE IF NOT EXISTS rework_actuals (
+    id INTEGER PRIMARY KEY,
+    fit INTEGER NOT NULL REFERENCES fits(id),
+    order_id INTEGER NOT NULL REFERENCES rework_orders(id),
+    phase TEXT NOT NULL CHECK (phase IN ('start', 'finish')),
+    seam TEXT NOT NULL,
+    position INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS rework_actuals_fit ON rework_actuals(fit, position);
 '''
 
 

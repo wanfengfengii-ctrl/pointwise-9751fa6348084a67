@@ -79,11 +79,11 @@ def render_members(members):
     return '<ul>' + ''.join(f'<li><code>{text(member)}</code></li>' for member in members) + '</ul>'
 
 
-def render_worksheet(view):
+def render_worksheet(view, banner=''):
     edition = view.edition
     draft = view.draft
     selected = set(draft.seams) if draft else set()
-    parts = [f'<p>板号 {link(edition.board, "/boards", board=edition.board)}</p>', render_grid(edition.cells)]
+    parts = [banner, f'<p>板号 {link(edition.board, "/boards", board=edition.board)}</p>', render_grid(edition.cells)]
     if not edition.seams:
         parts.append('<p>这张校样没有可核接缝。</p>')
         return page(f'校样 {edition.id}', ''.join(parts))

@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,14 +18,18 @@ from bench.forms import (
     render_members, render_pending_form, render_worksheet, text,
 )
 from bench.preview import build_continuation_view, open_worksheet, preview_inspection
+from bench.rework_pages import (
+    render_order_detail, render_rework_conflict_page, render_rework_page,
+)
 from collection.archive import list_board_reports
 from collection.closeout import close_board
 from collection.lookup import collect_by_number
 from handoff.claims import read_claim
 from handoff.commit import SubmissionResult, submit_inspection
 from handoff.receipts import read_receipt
+from rework import orders as rework_orders
 from remount.observations import append_observation
-from remount.registration import read_fit, register_fit
+from remount.registration import find_fit_for_source, read_fit, register_fit
 from remount.review import review_fit
 from workshop_db import MissingRecord, WorkshopError, connect, initialize_storage, pack, write_transaction
 
@@ -58,7 +63,24 @@ def _response(status, payload, html, wants_json):
 
 
 def _error(error, wants_json):
-    return _response(error.status, {'error': str(error)}, page('办理提示', f'<p>{text(error)}</p>'), wants_json)
+    payload = {'error': str(error)}
+    extra = getattr(error, 'payload', None)
+    if isinstance(extra, dict):
+        payload.update(extra)
+    return _response(error.status, payload, page('办理提示', f'<p>{text(error)}</p>'), wants_json)
+
+
+def _policy_from_values(values, server_default):
+    raw = values[0] if values else None
+    return rework_orders.resolve_policy(raw, server_default)
+
+
+def _policy_from_query(query, server_default):
+    return _policy_from_values(query.get('policy', []), server_default)
+
+
+def _policy_from_fields(fields, server_default):
+    return _policy_from_values(fields.get('policy', []), server_default)
 
 
 def _home(db):
@@ -78,6 +100,10 @@ placeholder='[{{"name":"a","row":0,"column":0,"tile":"青"}}]'></textarea></labe
 <label>签收号或交件号 <input name="number" required></label><button type="submit">取件</button></form>
 <form method="get" action="/remount"><label>改框号 <input name="fit" required></label>
 <button type="submit">审阅改框</button></form>
+<form method="get" action="/rework"><label>返工页改框号 <input name="fit" required></label>
+<button type="submit">进入改框返工页</button></form>
+<form method="get" action="/rework"><label>按返工单号查看 <input name="order" required></label>
+<button type="submit">查返工单</button></form>
 <form method="get" action="/inspection"><label>实核号 <input name="inspection" required></label>
 <button type="submit">打开办理页</button></form></section>''')
 
@@ -110,18 +136,27 @@ def _edition_page(edition):
     return page(f'固定版 {edition.id}', body)
 
 
-def _fit_page(review):
+def _fit_page(review, rework_view=None):
     fit = review.fit
     old = link(fit.source, '/worksheet', edition=fit.source)
     new = link(fit.target, '/worksheet', edition=fit.target)
-    body = f'<p>旧校样 {old} → 新校样 {new}</p><h2>整板候选</h2>'
-    active = {candidate.name for candidate in review.compatible}
+    rework_link = link('进入改框返工页（按旧缝夹号 / 新版定点派工）', '/rework', fit=fit.id)
+    body = f'<p>旧校样 {old} → 新校样 {new} · {rework_link}</p><h2>整板候选</h2>'
+    if rework_view is not None and rework_view.get('orders'):
+        active = set(rework_view.get('live_compatible') or [])
+        active_note = '（已按返工轮已受理实位收窄；补标相容候选另见 JSON 的 observation_compatible）'
+    else:
+        active = {candidate.name for candidate in review.compatible}
+        active_note = ''
     for candidate in fit.candidates:
         state = '相容' if candidate.name in active else '已排除'
         pairs = ''.join(f'<li>{text(a)} → {text(b)}</li>' for a, b in candidate.mapping.items())
         body += f'<details><summary>{text(candidate.name)} · {state}</summary><ul>{pairs}</ul></details>'
+    body += f'<p class="hint">{active_note}</p>'
     if review.conflict:
         body += '<p class="status">实物证据冲突，当前没有相容候选。</p>'
+    if rework_view is not None and rework_view.get('round_conflict') and not review.conflict:
+        body += '<p class="status">返工轮的在办占位或已受理实位当前没有共同相容解释，请到返工页查看冲突现况。</p>'
     observations = ''.join(
         f'<li>{text(item.id)} · {text(item.marker)} → {text(item.target_cell)}</li>'
         for item in review.observations
@@ -185,14 +220,51 @@ def _open_inspection(db, inspection):
     return asdict(result), _render_submission(db, result)
 
 
-def _get_route(db, path, query):
+def _rework_get(db, query, default_policy):
+    policy = _policy_from_query(query, default_policy)
+    order_raw = field(query, 'order', required=False)
+    fit_raw = field(query, 'fit', required=False)
+    if order_raw:
+        order = rework_orders.read_order(db, order_raw)
+        if order is None:
+            raise MissingRecord('找不到返工单。')
+        view = rework_orders.build_rework_view(db, order.fit, policy)
+        order_dict = next((item for item in view['orders'] if item['id'] == order.id), None)
+        if order_dict is None:  # 防御：单号存在但视图未列出
+            view = rework_orders.build_rework_view(db, order.fit, policy)
+            order_dict = next(item for item in view['orders'] if item['id'] == order.id)
+        source = read_edition(db, view['source'])
+        target = read_edition(db, view['target'])
+        html = render_order_detail(view, order_dict, source, target)
+        return {**view, 'order': order_dict}, html
+    if fit_raw:
+        fit = read_fit(db, fit_raw)
+        if fit is None:
+            raise MissingRecord('找不到改框记录。')
+        view = rework_orders.build_rework_view(db, fit.id, policy)
+        source = read_edition(db, view['source'])
+        target = read_edition(db, view['target'])
+        html = render_rework_page(view, source, target)
+        return view, html
+    raise WorkshopError('请提供 fit 改框号或 order 返工单号。')
+
+
+def _get_route(db, path, query, rework_policy='clip'):
     if path == '/':
         return _home(db)
     if path == '/boards':
         return _board_view(db, field(query, 'board'))
     if path == '/worksheet':
-        view = open_worksheet(db, field(query, 'edition'), field(query, 'inspection', required=False))
-        return asdict(view), render_worksheet(view)
+        edition_id = field(query, 'edition')
+        view = open_worksheet(db, edition_id, field(query, 'inspection', required=False))
+        banner = ''
+        fit = find_fit_for_source(db, edition_id)
+        if fit is not None:
+            banner = (
+                f'<p class="status">该旧校样已登记改框 {link(fit.id, "/remount", fit=fit.id)}；'
+                f'{link("进入改框返工页（按旧缝夹号 / 新版定点派工）", "/rework", fit=fit.id)}</p>'
+            )
+        return asdict(view), render_worksheet(view, banner=banner)
     if path in ('/editions', '/seam'):
         edition = open_worksheet(db, field(query, 'edition')).edition
         if path == '/editions':
@@ -211,7 +283,21 @@ def _get_route(db, path, query):
         if fit is None:
             raise MissingRecord('找不到改框记录。')
         review = review_fit(db, fit)
-        return asdict(review), _fit_page(review)
+        policy = _policy_from_query(query, rework_policy)
+        orders = rework_orders.list_orders(db, fit_number=fit.id)
+        if not orders:
+            return asdict(review), _fit_page(review)
+        rework_view = rework_orders.build_rework_view(db, fit.id, policy, review=review, orders=orders)
+        payload = asdict(review)
+        live_names = set(rework_view.get('live_compatible') or [])
+        payload['compatible'] = [
+            candidate for candidate in payload['compatible']
+            if candidate['name'] in live_names
+        ]
+        payload['rework'] = rework_view
+        return payload, _fit_page(review, rework_view=rework_view)
+    if path == '/rework':
+        return _rework_get(db, query, rework_policy)
     if path == '/inspection':
         return _open_inspection(db, field(query, 'inspection'))
     if path == '/collect':
@@ -220,7 +306,78 @@ def _get_route(db, path, query):
     raise MissingRecord('找不到该工作页。')
 
 
-def _post_route(db, path, fields):
+def _rework_conflict_tuple(db, error, fit_number, policy, single_order=None):
+    view = {}
+    if fit_number:
+        try:
+            view = rework_orders.build_rework_view(db, fit_number, policy)
+        except WorkshopError:
+            view = {'fit': fit_number, 'policy': policy, 'orders': []}
+    payload = {'error': str(error), 'reason': str(error), **view}
+    if single_order:
+        target_order = next((item for item in view.get('orders', []) if item['id'] == single_order), None)
+        if target_order is None:
+            loaded = rework_orders.read_order(db, single_order)
+            if loaded is not None and view.get('orders'):
+                target_order = next((item for item in view['orders'] if item['id'] == loaded.id), None)
+        if target_order is not None:
+            payload['order'] = target_order
+    source = read_edition(db, view['source']) if view.get('source') else None
+    target = read_edition(db, view['target']) if view.get('target') else None
+    if source is not None and target is not None:
+        html = render_rework_conflict_page(error, view, source, target)
+    else:
+        html = page('办理冲突', f'<p class="status">{text(error)}</p>')
+    return 409, payload, html
+
+
+def _rework_post(db, path, fields, default_policy):
+    policy = _policy_from_fields(fields, default_policy)
+    try:
+        if path == '/rework/assign':
+            fit_number = field(fields, 'fit')
+            seam = field(fields, 'seam')
+            clip_values = fields.get('clip', [])
+            clip = clip_values[0] if clip_values else None
+            order, view = rework_orders.assign_rework_order(
+                db, fit_number, seam, clip, policy)
+            status = 201
+            notice = f'派单成功：{order.id} 已领（{order.status}）。'
+        elif path == '/rework/start':
+            order_id = field(fields, 'order')
+            actual_values = fields.get('actual', [])
+            actual = actual_values[0] if actual_values else None
+            if actual is not None and not actual.strip():
+                actual = None
+            order, view = rework_orders.start_rework_order(
+                db, order_id, actual, policy)
+            status = 200
+            notice = f'{order.id} 已开工（{order.status}）。'
+        elif path == '/rework/finish':
+            order_id = field(fields, 'order')
+            actual = field(fields, 'actual')
+            order, view = rework_orders.finish_rework_order(
+                db, order_id, actual, policy)
+            status = 200
+            notice = f'{order.id} 已完工，实做缝固定为 {order.finish_actual}。'
+        else:
+            raise MissingRecord('找不到该返工办理入口。')
+    except rework_orders.ReworkConflict as error:
+        fit_number = error.fit or (fields.get('fit', [None])[0] if 'fit' in fields else None)
+        single_order = None
+        if path in ('/rework/start', '/rework/finish'):
+            order_values = fields.get('order', [])
+            single_order = order_values[0] if order_values else None
+        return _rework_conflict_tuple(db, error, fit_number, policy, single_order=single_order)
+    order_dict = next(item for item in view['orders'] if item['id'] == order.id)
+    source = read_edition(db, view['source'])
+    target = read_edition(db, view['target'])
+    html = render_rework_page(view, source, target, notice=notice, focus=order.id)
+    payload = {**view, 'order': order_dict}
+    return status, payload, html
+
+
+def _post_route(db, path, fields, wants_json=False, rework_policy='clip'):
     if path == '/boards/draft':
         board = field(fields, 'board')
         save_board_draft(db, board, _json_field(fields, 'cells'))
@@ -240,10 +397,36 @@ def _post_route(db, path, fields):
             review = review_fit(db, fit)
         return 201, asdict(review), _fit_page(review)
     if path == '/observation':
-        with write_transaction(db):
-            item = append_observation(db, field(fields, 'fit'), field(fields, 'marker'), field(fields, 'destination'))
-            review = review_fit(db, read_fit(db, item.fit))
-        return 201, {'observation': asdict(item), **asdict(review)}, _fit_page(review)
+        policy = _policy_from_fields(fields, rework_policy)
+        fit_number = field(fields, 'fit')
+        marker = field(fields, 'marker')
+        destination = field(fields, 'destination')
+        try:
+            with write_transaction(db):
+                fit = read_fit(db, fit_number)
+                if fit is None:
+                    raise MissingRecord('找不到改框记录。')
+                before = review_fit(db, fit)
+                item = append_observation(db, fit_number, marker, destination)
+                review = review_fit(db, read_fit(db, item.fit))
+                orders = rework_orders.list_orders(db, fit_number=fit.id)
+                if not orders:
+                    rework_view = None
+                else:
+                    rework_orders.check_observation_round(
+                        db, fit_number, before, review, policy,
+                        marker=marker, destination=destination,
+                    )
+                    rework_view = rework_orders.build_rework_view(
+                        db, fit_number, policy, review=review, orders=orders)
+        except rework_orders.ReworkConflict as error:
+            return _rework_conflict_tuple(db, error, fit_number, policy)
+        if rework_view is None:
+            return 201, {'observation': asdict(item), **asdict(review)}, _fit_page(review)
+        payload = {'observation': asdict(item), **asdict(review), 'rework': rework_view}
+        return 201, payload, _fit_page(review, rework_view=rework_view)
+    if path in ('/rework/assign', '/rework/start', '/rework/finish'):
+        return _rework_post(db, path, fields, rework_policy)
     if path == '/submit':
         form = parse_inspection_form(fields, submitting=True)
         result = submit_inspection(db, form.inspection, form.edition, form.members)
@@ -256,8 +439,10 @@ def _post_route(db, path, fields):
     raise MissingRecord('找不到该办理入口。')
 
 
-def dispatch_workshop_request(db, method, target, body=b'', *, wants_json=False):
+def dispatch_workshop_request(db, method, target, body=b'', *, wants_json=False, rework_policy=None):
     try:
+        effective_policy = rework_orders.resolve_policy(
+            rework_policy or os.environ.get('WORKSHOP_REWORK_POLICY', 'clip'))
         try:
             url = urlsplit(target)
             query = parse_qs(url.query, keep_blank_values=True, errors='strict')
@@ -265,10 +450,10 @@ def dispatch_workshop_request(db, method, target, body=b'', *, wants_json=False)
         except (UnicodeError, ValueError) as error:
             raise BadRequest('请求地址或表单编码无效。') from error
         if method == 'GET':
-            payload, html = _get_route(db, url.path, query)
+            payload, html = _get_route(db, url.path, query, effective_policy)
             return _response(200, payload, html, wants_json)
         if method == 'POST':
-            status, payload, html = _post_route(db, url.path, fields)
+            status, payload, html = _post_route(db, url.path, fields, wants_json, effective_policy)
             return _response(status, payload, html, wants_json)
         raise BadRequest('请使用 GET 或 POST。')
     except WorkshopError as error:
@@ -302,7 +487,10 @@ class WorkshopRequestHandler(BaseHTTPRequestHandler):
         else:
             body = b''
         with closing(connect(self.server.db_path)) as db:
-            response = dispatch_workshop_request(db, self.command, self.path, body, wants_json=wants_json)
+            response = dispatch_workshop_request(
+                db, self.command, self.path, body, wants_json=wants_json,
+                rework_policy=getattr(self.server, 'rework_policy', 'clip'),
+            )
         self._send(response)
 
     def _send(self, response):
@@ -318,10 +506,14 @@ class WorkshopRequestHandler(BaseHTTPRequestHandler):
         return
 
 
-def serve_workshop(db_path, host='127.0.0.1', port=8000):
+def serve_workshop(db_path, host='127.0.0.1', port=8000, rework_policy=None):
     initialize_storage(db_path)
+    if rework_policy is None:
+        rework_policy = os.environ.get('WORKSHOP_REWORK_POLICY', 'clip')
+    rework_policy = rework_orders.resolve_policy(rework_policy)
     server = ThreadingHTTPServer((host, port), WorkshopRequestHandler)
     server.db_path = db_path
+    server.rework_policy = rework_policy
     return server
 
 
@@ -377,6 +569,8 @@ def main():
     serve = subparsers.add_parser('serve')
     serve.add_argument('database')
     serve.add_argument('--port', type=int, default=8000)
+    serve.add_argument('--rework-policy', choices=rework_orders.POLICIES, default=None,
+                       help='返工台开工规则：clip（凭夹开工后报实位，默认）或 located（先核位再开工）')
     subparsers.add_parser('demo')
     args = parser.parse_args()
     try:
@@ -386,7 +580,8 @@ def main():
                 editions = initialize_samples(db, args.samples)
             print(pack({'installed': [{'board': edition.board, 'edition': edition.id} for edition in editions]}))
         elif args.command == 'serve':
-            with serve_workshop(args.database, port=args.port) as server:
+            with serve_workshop(args.database, port=args.port,
+                                rework_policy=getattr(args, 'rework_policy', None)) as server:
                 print(f'http://127.0.0.1:{server.server_port}/', flush=True)
                 try:
                     server.serve_forever()
